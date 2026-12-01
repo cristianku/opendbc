@@ -1,6 +1,7 @@
-#pragma once
+#ifndef SAFETY_MODES_PSA_H
+#define SAFETY_MODES_PSA_H
 
-// #include "opendbc/safety/declarations.h"
+#include "opendbc/safety/declarations.h"
 
 #define PSA_STEERING              757U  // RX from XXX, driver torque
 #define PSA_STEERING_ALT          773U  // RX from EPS, steering angle
@@ -26,7 +27,6 @@
 #define PSA_CAM_BUS  2U
 
 #define PSA_LONG_CONTROL 1U  // safetyParam; matches opendbc/car/psa/values.py
-static bool psa_long_control = false;
 // Shared checks; the gas source is selected separately for each profile.
 #define PSA_COMMON_RX_CHECKS \
   {.msg = {{PSA_HS2_DAT_MDD_CMD_452, PSA_ADAS_BUS, 6, 20U, .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}}, \
@@ -84,12 +84,11 @@ static uint32_t psa_get_checksum(const CANPacket_t *msg) {
   return chksum;
 }
 
-// static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, int chk_pos) {
-static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, int chk_pos, bool chk_high_nibble) {
-  int len = GET_LEN(msg);
+static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, uint32_t chk_pos, bool chk_high_nibble) {
+  uint32_t len = GET_LEN(msg);
 
   uint8_t sum = 0;
-  for (int i = 0; i < len; i++) {
+  for (uint32_t i = 0U; i < len; i++) {
     uint8_t b = msg->data[i];
 
     if (i == chk_pos) {
@@ -106,9 +105,9 @@ static uint32_t psa_compute_checksum(const CANPacket_t *msg) {
   if (msg->addr == PSA_STEERING_ALT) {
     // 3008 recorded STEERING_ALT uses XOR over bytes 0..4 only, with
     // the checksum nibble cleared. It does not use the generic PSA sum.
-    for (int i = 0; i < 5; i++) {
+    for (uint32_t i = 0U; i < 5U; i++) {
       uint8_t b = msg->data[i];
-      if (i == 4) {
+      if (i == 4U) {
         b &= 0xFU;
       }
       chk ^= (b >> 4) ^ (b & 0xFU);
@@ -117,17 +116,17 @@ static uint32_t psa_compute_checksum(const CANPacket_t *msg) {
   }
   // [steering checksum] - END
   if (msg->addr == PSA_HS2_DAT_MDD_CMD_452) {
-    chk = _psa_compute_checksum(msg, 0x4, 5, false);   // checksum in LOW nibble of byte 5
+    chk = _psa_compute_checksum(msg, 0x4, 5U, false);   // checksum in LOW nibble of byte 5
   } else if (msg->addr == PSA_HS2_DYN_ABR_38D) {
-    chk = _psa_compute_checksum(msg, 0x7, 5, false);   // checksum in LOW nibble of byte 5
+    chk = _psa_compute_checksum(msg, 0x7, 5U, false);   // checksum in LOW nibble of byte 5
   } else if (msg->addr == PSA_STEERING) {
-    chk = _psa_compute_checksum(msg, 0xB, 0, true);    // default init 0xB, checksum in HIGH nibble of byte 0
+    chk = _psa_compute_checksum(msg, 0xB, 0U, true);    // default init 0xB, checksum in HIGH nibble of byte 0
   } else if (msg->addr == PSA_HS2_DYN1_MDD_ETAT_2B6) {
-    chk = _psa_compute_checksum(msg, 0xC, 7, false);   // checksum in LOW nibble of byte 7
+    chk = _psa_compute_checksum(msg, 0xC, 7U, false);   // checksum in LOW nibble of byte 7
   } else if (msg->addr == PSA_HS2_DYN_MDD_ETAT_2F6) {
-    chk = _psa_compute_checksum(msg, 0x8, 6, false);   // checksum in LOW nibble of byte 6
+    chk = _psa_compute_checksum(msg, 0x8, 6U, false);   // checksum in LOW nibble of byte 6
   } else if (msg->addr == PSA_NEW_MSG_42D) {
-    chk = _psa_compute_checksum(msg, 0xC, 2, true);    // checksum in HIGH nibble of byte 2
+    chk = _psa_compute_checksum(msg, 0xC, 2U, true);    // checksum in HIGH nibble of byte 2
   } else {
   }
   return chk;
@@ -136,18 +135,18 @@ static uint32_t psa_compute_checksum(const CANPacket_t *msg) {
 static void psa_rx_hook(const CANPacket_t *msg) {
 
   if (msg->bus == PSA_MAIN_BUS) {
-    if (psa_long_control && (msg->addr == PSA_DYN5_CMM)) {
-      gas_pressed = msg->data[2] > 0U; // P334_ACCPed_Position, same source as carstate.py
+    if (safety_setup.psa_long_control && (msg->addr == PSA_DYN5_CMM)) {
+      safety.gas_pressed = msg->data[2] > 0U; // P334_ACCPed_Position, same source as carstate.py
     }
     // Wheel speeds from Dyn4_FRE - calculate average like carstate.py parse_wheel_speeds
     if (msg->addr == PSA_DYN4_FRE) {
-      int fl = (msg->data[0] << 8) | msg->data[1];  // P263_VehV_VPsvValWhlFrtL
-      int fr = (msg->data[2] << 8) | msg->data[3];  // P264_VehV_VPsvValWhlFrtR
-      int rl = (msg->data[4] << 8) | msg->data[5];  // P265_VehV_VPsvValWhlBckL
-      int rr = (msg->data[6] << 8) | msg->data[7];  // P266_VehV_VPsvValWhlBckR
+      uint32_t fl = GET_BYTES_BE(msg, 0, 2);  // P263_VehV_VPsvValWhlFrtL
+      uint32_t fr = GET_BYTES_BE(msg, 2, 2);  // P264_VehV_VPsvValWhlFrtR
+      uint32_t rl = GET_BYTES_BE(msg, 4, 2);  // P265_VehV_VPsvValWhlBckL
+      uint32_t rr = GET_BYTES_BE(msg, 6, 2);  // P266_VehV_VPsvValWhlBckR
       // Average of 4 wheel speeds, scale 0.01 km/h, convert to m/s (use float division)
-      float speed_ms = (fl + fr + rl + rr) * 0.0025 * KPH_TO_MS;
-      vehicle_moving = speed_ms > 0.1 * KPH_TO_MS;
+      float speed_ms = (float)(fl + fr + rl + rr) * 0.0025f * KPH_TO_MS;
+      safety.vehicle_moving = speed_ms > (0.1f * KPH_TO_MS);
       UPDATE_VEHICLE_SPEED(speed_ms);
 
     }
@@ -157,32 +156,32 @@ static void psa_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == PSA_HS2_DAT_MDD_CMD_452) {
       // LONGITUDINAL_REGULATION_TYPE: 0 off, 1 RVV, 2 limiter, 3 ACC.
       const unsigned int regulation_type = msg->data[0] & 3U;
-      acc_main_on = (regulation_type == 1U) || (regulation_type == 3U);
-      pcm_cruise_check((msg->data[2U] >> 7U) & 1U); // RVV_ACC_ACTIVATION_REQ
+      safety.acc_main_on = (regulation_type == 1U) || (regulation_type == 3U);
+      pcm_cruise_check(GET_BIT(msg, 23U)); // RVV_ACC_ACTIVATION_REQ
     }
   }
 
 
   if (msg->bus == PSA_CAM_BUS) {
     // [acc hold] - START
-    if (!psa_long_control && (msg->addr == PSA_DRIVER)) {
-      gas_pressed = msg->data[3] > 0U; // GAS_PEDAL
+    if (!safety_setup.psa_long_control && (msg->addr == PSA_DRIVER)) {
+      safety.gas_pressed = msg->data[3] > 0U; // GAS_PEDAL
     }
     // [acc hold] - END
     if (msg->addr == PSA_DAT_BSI) {
-      brake_pressed = (msg->data[0U] >> 5U) & 1U; // P013_MainBrake
+      safety.brake_pressed = GET_BIT(msg, 5U); // P013_MainBrake
     }
   }
 
   // CAN0 or CAN2
   if (msg->addr == PSA_STEERING_ALT) {
-    int angle_meas_new = to_signed((msg->data[0] << 8) | msg->data[1], 16); // ANGLE
-    update_sample(&angle_meas, angle_meas_new);
+    int angle_meas_new = to_signed(GET_BYTES_BE(msg, 0, 2), 16); // ANGLE
+    update_sample(&safety.angle_meas, angle_meas_new);
   }
 
   if ((msg->bus == PSA_MAIN_BUS) && (msg->addr == PSA_STEERING)) {
     int driver_torque = to_signed(msg->data[1], 8);
-    update_sample(&torque_driver, driver_torque);
+    update_sample(&safety.torque_driver, driver_torque);
   }
 }
 
@@ -200,14 +199,14 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
   };
 
   // [psa longitudinal] - START
-  const bool longitudinal_allowed = psa_long_control && get_longitudinal_allowed() && !brake_pressed_prev;
+  const bool longitudinal_allowed = safety_setup.psa_long_control && get_longitudinal_allowed() && !safety.brake_pressed_prev;
   if (msg->addr == PSA_HS2_DYN1_MDD_ETAT_2B6) {
     const unsigned int accel = msg->data[0];                       // raw * 0.05 - 10.65 m/s^2
     const unsigned int potential_req = msg->data[1] & 3U;
     const unsigned int min_time = msg->data[1] >> 2;
-    const unsigned int potential = (msg->data[2] << 4) | (msg->data[3] >> 4); // raw * 4 - 4000 Nm
+    const unsigned int potential = ((unsigned int)msg->data[2] << 4) | ((unsigned int)msg->data[3] >> 4); // raw * 4 - 4000 Nm
     const unsigned int status = msg->data[3] & 15U;
-    const unsigned int wheel = (msg->data[4] << 6) | (msg->data[5] >> 2);     // raw - 4000 Nm
+    const unsigned int wheel = ((unsigned int)msg->data[4] << 6) | ((unsigned int)msg->data[5] >> 2);     // raw - 4000 Nm
     const unsigned int wheel_req = msg->data[5] & 3U;
     const unsigned int auto_braking_status = msg->data[6] & 7U;
     const unsigned int decel_type = (msg->data[6] >> 3) & 3U;
@@ -219,7 +218,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
     const bool no_decel = (accel == 254U) && (decel_type == 0U) && !decel_req;
     // Suspended carries no actuation, including across pedal release/disengagement.
     const bool inactive = no_torque && no_decel && (potential_req == 0U) &&
-                          (min_time == 0U) && ((status == 2U) || (status == 3U) || (psa_long_control && (status == 5U)));
+                          (min_time == 0U) && ((status == 2U) || (status == 3U) || (safety_setup.psa_long_control && (status == 5U)));
     // Stock GMP pair by GEAR_TYPE: odd 6.2 s; even 1.5 s (3008) or 3.6 s (C4 SpaceTourer).
     bool gmp_min_time = false;
     if (gear_type == 1U) {
@@ -237,7 +236,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
                          (decel_type == 1U) && decel_req && (accel >= 173U) && (accel <= 213U);
     // Stop and go as the stock radar (LongitudinalParams.HOLD_* / LAUNCH_*): the lowest decel holds the
     // stopped car, sent from 0.3 m/s, 1 m/s leaves margin for the speed window; the launch adds +2.0 to GMP.
-    const float speed_max = (float)vehicle_speed.max / VEHICLE_SPEED_FACTOR;
+    const float speed_max = (float)safety.vehicle_speed.max / VEHICLE_SPEED_FACTOR;
     const bool hold = (potential_req == 2U) && no_torque && (min_time == 0U) &&
                       (decel_type == 1U) && decel_req && (accel == 0U) && (speed_max < 1.0f);
     const bool launch = (potential_req == 1U) && (wheel_req == 1U) &&
@@ -261,8 +260,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
   // // Safety check for LKA
   if (msg->addr == PSA_LANE_KEEP_ASSIST) {
     // TORQUE: 31|11@0-
-    int desired_torque = (msg->data[3] << 3) | (msg->data[4] >> 5);
-    desired_torque = to_signed(desired_torque, 11);
+    int desired_torque = to_signed(((uint32_t)msg->data[3] << 3) | ((uint32_t)msg->data[4] >> 5), 11);
 
     // TORQUE_FACTOR: 47|7@0+
     uint8_t torque_factor = (msg->data[5] & 0xFEU) >> 1;
@@ -271,7 +269,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
     // The legacy controller limits effective torque, then divides by factor.
     // E.g. raw 448 at factor 25 is effective 112, a valid release from 150.
     int product = desired_torque * torque_factor;
-    int effective_torque = (SAFETY_ABS(product) + 50) / 100;
+    int effective_torque = (((product < 0) ? -product : product) + 50) / 100;
     if (product < 0) {
       effective_torque = -effective_torque;
     }
@@ -280,26 +278,26 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
                        (torque_factor <= 100U) && (lka_active || (desired_torque == 0));
     // Zero torque is an immediate release (driver override, rearm, disengage).
     if (shape_valid && (desired_torque == 0)) {
-      desired_torque_last = 0;
-      rt_torque_last = 0;
-      ts_torque_check_last = microsecond_timer_get();
+      safety.desired_torque_last = 0;
+      safety.rt_torque_last = 0;
+      safety.ts_torque_check_last = safety_ts;
     }
     // The generic driver check permits faster decreases absent opposition;
     // also enforce the controller's normal 8/38 envelope in effective units.
-    int highest = desired_torque_last > 0 ? desired_torque_last + PSA_STEERING_LIMITS.max_rate_up :
-                  SAFETY_MIN(desired_torque_last + PSA_STEERING_LIMITS.max_rate_down, PSA_STEERING_LIMITS.max_rate_up);
-    int lowest = desired_torque_last > 0 ?
-                 SAFETY_MAX(desired_torque_last - PSA_STEERING_LIMITS.max_rate_down, -PSA_STEERING_LIMITS.max_rate_up) :
-                 desired_torque_last - PSA_STEERING_LIMITS.max_rate_up;
+    int highest = (safety.desired_torque_last > 0) ? (safety.desired_torque_last + PSA_STEERING_LIMITS.max_rate_up) :
+                  safety_min_int(safety.desired_torque_last + PSA_STEERING_LIMITS.max_rate_down, PSA_STEERING_LIMITS.max_rate_up);
+    int lowest = (safety.desired_torque_last > 0) ?
+                 safety_max_int(safety.desired_torque_last - PSA_STEERING_LIMITS.max_rate_down, -PSA_STEERING_LIMITS.max_rate_up) :
+                 (safety.desired_torque_last - PSA_STEERING_LIMITS.max_rate_up);
     bool violation = safety_max_limit_check(effective_torque, highest, lowest);
     violation |= steer_torque_cmd_checks(effective_torque, lka_active, PSA_STEERING_LIMITS);
 
     tx = shape_valid && !violation &&
-         ((desired_torque == 0) || ((controls_allowed || controls_allowed_lateral) && !brake_pressed_prev));
+         ((desired_torque == 0) || ((safety.controls_allowed || safety.controls_allowed_lateral) && !safety.brake_pressed_prev));
     if (!tx) {
-      desired_torque_last = 0;
-      rt_torque_last = 0;
-      ts_torque_check_last = microsecond_timer_get();
+      safety.desired_torque_last = 0;
+      safety.rt_torque_last = 0;
+      safety.ts_torque_check_last = safety_ts;
     }
   }
 
@@ -308,13 +306,13 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
   }
   // ARTIV diagnostics: allow exact unpadded TesterPresent and programming requests.
   if (msg->addr == PSA_REQ_DIAG_ARTIV) {
-    if (GET_LEN(msg) == 3) {
+    if (GET_LEN(msg) == 3U) {
       bool is_tester_present = (msg->data[1] == 0x3EU) && (msg->data[2] == 0x00U);
       bool is_programming_session = (msg->data[1] == 0x10U) && (msg->data[2] == 0x02U);
       if ((msg->data[0] != 0x02U) || (!is_tester_present && !is_programming_session)) {
         tx = false;
       }
-    } else if (GET_LEN(msg) == 8) {
+    } else if (GET_LEN(msg) == 8U) {
       uint32_t first_word = GET_BYTES_LE(msg, 0, 4);
       bool zero_padding = GET_BYTES_LE(msg, 4, 4) == 0x0U;
       bool is_programming_session = first_word == 0x00021002U;       // 02 10 02 00
@@ -333,7 +331,7 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
 }
 
 static safety_config psa_init(uint16_t param) {
-  psa_long_control = GET_FLAG(param, PSA_LONG_CONTROL);
+  safety_setup.psa_long_control = GET_FLAG(param, PSA_LONG_CONTROL);
   static const CanMsg PSA_TX_MSGS[] = {
     {PSA_LANE_KEEP_ASSIST, PSA_MAIN_BUS, 8, .check_relay = true}, // EPS steering
     {PSA_IS_DAT_DIRA, PSA_CAM_BUS, 4, .check_relay = false}, // hold steering wheel
@@ -350,11 +348,11 @@ static safety_config psa_init(uint16_t param) {
 
   // Require the physical 100 Hz pedal for the 3008 longitudinal profile; do not
   // allow the constant-zero DRIVER message to satisfy this receive check instead.
-  static RxCheck psa_long_rx_checks[] = {
+  static const RxCheck psa_long_rx_checks[] = {
     PSA_COMMON_RX_CHECKS
     {.msg = {{PSA_DYN5_CMM, PSA_MAIN_BUS, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, {0}, {0}}},
   };
-  static RxCheck psa_rx_checks[] = {
+  static const RxCheck psa_rx_checks[] = {
     PSA_COMMON_RX_CHECKS
     {.msg = {
       {PSA_DRIVER, PSA_CAM_BUS, 5, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},
@@ -363,7 +361,7 @@ static safety_config psa_init(uint16_t param) {
     }},
   };
 
-  return psa_long_control ? BUILD_SAFETY_CFG(psa_long_rx_checks, PSA_TX_MSGS) : BUILD_SAFETY_CFG(psa_rx_checks, PSA_TX_MSGS);
+  return safety_setup.psa_long_control ? BUILD_SAFETY_CFG(psa_long_rx_checks, PSA_TX_MSGS) : BUILD_SAFETY_CFG(psa_rx_checks, PSA_TX_MSGS);
 }
 
 const safety_hooks psa_hooks = {
@@ -374,3 +372,5 @@ const safety_hooks psa_hooks = {
   .get_checksum = psa_get_checksum,
   .compute_checksum = psa_compute_checksum,
 };
+
+#endif  // SAFETY_MODES_PSA_H

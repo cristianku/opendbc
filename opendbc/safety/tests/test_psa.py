@@ -172,6 +172,26 @@ class TestPsaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._tx(common.make_msg(self.ADAS_BUS, REQ_DIAG_ARTIV, dat=dat)), dat.hex())
 
 
+class TestPsaIgnition(common.CanIgnitionSafetyTest):
+  # Dat_BSI1->P369_Com_stElecNetRaw, read on bus 0 while the relay is open; 5 is ignition on
+  IGNITION_VALUES = range(16)
+  IGNITION_ON_VALUES = {5}
+  IGNITION_COUNTER_MOD = 16
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    assert counter is not None  # IGNITION_COUNTER_MOD is set
+    return common.make_msg(bus, 0x432, dat=bytes([0, counter, 0, 0, 0, 0, 0, value << 4]))
+
+
+class TestPsaEngineIgnition(common.CanIgnitionSafetyTest):
+  # 0x348 bit 41 EV running, bit 42 ICE running, no counter
+  IGNITION_VALUES = range(8)
+  IGNITION_ON_VALUES = {2, 3, 4, 5, 6, 7}
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    return common.make_msg(bus, 0x348, dat=bytes([0, 0, 0, 0, 0, value, 0, 0]))
+
+
 class TestPsaStockSafety(TestPsaSafetyBase):
 
   def setUp(self):
