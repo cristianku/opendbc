@@ -17,7 +17,7 @@ HS2_DAT_ARTIV_V2_4F6 = 0x4F6
 HS2_DYN1_MDD_ETAT_2B6 = 0x2B6
 
 
-class TestPsaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
+class TestPsaSafetyBase(common.CarSafetyTest, common.VehicleSpeedSafetyTest):
   RELAY_MALFUNCTION_ADDRS = {0: (LANE_KEEP_ASSIST,)}
   FWD_BLACKLISTED_ADDRS = {2: [LANE_KEEP_ASSIST]}
   TX_MSGS = [
@@ -36,12 +36,7 @@ class TestPsaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   ADAS_BUS = 1
   CAM_BUS = 2
 
-  STEER_ANGLE_MAX = 390
-  DEG_TO_CAN = 10
-
-  ANGLE_RATE_BP = [0., 5., 25.]
-  ANGLE_RATE_UP = [2.5, 1.5, .2]
-  ANGLE_RATE_DOWN = [5., 2., .3]
+  STANDSTILL_THRESHOLD = 0.1 / 3.6
 
   def setUp(self):
     self.packer = CANPackerSafety("psa_aee2010_r3")
@@ -49,19 +44,40 @@ class TestPsaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.safety.set_safety_hooks(CarParams.SafetyModel.psa, 0)
     self.safety.init_tests()
 
-  def _angle_cmd_msg(self, angle: float, enabled: bool):
-    values = {"SET_ANGLE": angle, "TORQUE_FACTOR": 100 if enabled else 0}
+  def _steer(self, request, factor=100):
+    values = {"TORQUE_FACTOR": factor, "TORQUE": request}
     return self.packer.make_can_msg_safety("LANE_KEEP_ASSIST", self.MAIN_BUS, values)
 
-  def _angle_meas_msg(self, angle: float):
-    values = {"ANGLE": angle}
-    return self.packer.make_can_msg_safety("STEERING_ALT", self.MAIN_BUS, values)
+  def _lateral_steer_msg(self):
+    return self._steer(1)
+
+  def test_torque_envelope(self):
+    for sign in (1, -1):
+      self.safety.set_controls_allowed(False)
+      self.assertFalse(self._tx(self._steer(sign)))
+      self.assertTrue(self._tx(self._steer(0, 0)))
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self._steer(9 * sign)))
+      for t in range(2, 151, 2):
+        self.assertTrue(self._tx(self._steer(t * sign)))
+      self.assertFalse(self._tx(self._steer(151 * sign)))
+      self.assertFalse(self._tx(self._steer(sign, 0)))
+
+  def test_supervision_frame_shape(self):
+    for size in range(9):
+      for bus in (0, 1, 2):
+        frame = common.make_msg(bus, HS2_SUPV_ARTIV_796, size)
+        self.assertEqual(self._tx(frame), (bus, size) == (1, 8))
 
   def _pcm_status_msg(self, enable):
     values = {"RVV_ACC_ACTIVATION_REQ": enable}
     return self.packer.make_can_msg_safety("HS2_DAT_MDD_CMD_452", self.ADAS_BUS, values)
 
   def _speed_msg(self, speed):
+    wheels = ("P263_VehV_VPsvValWhlFrtL", "P264_VehV_VPsvValWhlFrtR", "P265_VehV_VPsvValWhlBckL", "P266_VehV_VPsvValWhlBckR")
+    return self.packer.make_can_msg_safety("Dyn4_FRE", self.MAIN_BUS, dict.fromkeys(wheels, speed * 3.6))
+
+  def _abr_msg(self, speed):
     values = {"VITESSE_VEHICULE_ROUES": speed * 3.6}
     return self.packer.make_can_msg_safety("HS2_DYN_ABR_38D", self.MAIN_BUS, values)
 
@@ -70,14 +86,13 @@ class TestPsaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     return self.packer.make_can_msg_safety("Dat_BSI", self.CAM_BUS, values)
 
   def _user_gas_msg(self, gas):
-    values = {"P002_Com_rAPP": int(gas * 100)}
-    return self.packer.make_can_msg_safety("Dyn_CMM", self.MAIN_BUS, values)
+    return self.packer.make_can_msg_safety("DRIVER", self.CAM_BUS, {"GAS_PEDAL": int(gas * 100)})
 
   def test_rx_hook(self):
     # speed
     for _ in range(10):
-      self.assertTrue(self._rx(self._speed_msg(0)))
-    msg = self._speed_msg(0)
+      self.assertTrue(self._rx(self._abr_msg(0)))
+    msg = self._abr_msg(0)
     # invalidate checksum
     msg[0].data[5] = 0x00
     self.assertFalse(self._rx(msg))

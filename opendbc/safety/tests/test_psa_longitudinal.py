@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 # [light braking] - END
 import unittest
+import numpy as np
 
 from opendbc.can.packer import CANPacker
 from opendbc.car import structs
 from opendbc.car.psa.tests.test_longitudinal import LongitudinalHarness, RADAR_IDS
-from opendbc.car.psa.values import PSA_LONG_CONTROL
+from opendbc.car.psa.values import LongitudinalParams, PSA_LONG_CONTROL
 from opendbc.safety.tests.libsafety import libsafety_py
 
 
@@ -194,12 +195,16 @@ class TestPsaLongitudinalSafety(unittest.TestCase):
     h.cs.out.vEgo = h.cs.out.vEgoRaw = 17.74
     h.cs.out.standstill = False
     counters = []
+    filtered = 0.
     for index, (route_seconds, accel, pitch) in enumerate(reference['samples']):
+      demand = np.interp(accel, LongitudinalParams.BRAKE_ACCEL_BP, LongitudinalParams.BRAKE_ACCEL_V)
       h.cc.actuators.accel = accel
       h.cc.orientationNED = [0, pitch, 0]
       next_time = reference['samples'][index + 1][0] if index + 1 < len(reference['samples']) else route_seconds + 0.05
       for _ in range(max(1, round((next_time - route_seconds) / 0.01))):
-        _, messages = h.step()
+        filtered = max(demand, (10 * filtered + demand) / 11)
+        out, messages = h.step()
+        self.assertAlmostEqual(out.accel, filtered, places=5)
         for message in messages:
           if message[0] in RADAR_IDS:
             self.assertTrue(self.tx(message), (route_seconds, message))
@@ -208,7 +213,7 @@ class TestPsaLongitudinalSafety(unittest.TestCase):
             self.assertEqual(values['ACC_STATUS'], 4)
             self.assertEqual(values['MDD_DECEL_CONTROL_REQ'], 1, route_seconds)
             self.assertEqual(values['WHEEL_TORQUE_REQUEST'], 0)
-            self.assertAlmostEqual(values['MDD_DESIRED_DECELERATION'], accel, delta=0.05)
+            self.assertAlmostEqual(values['MDD_DESIRED_DECELERATION'], filtered, delta=0.02501)
             counters.append(values['COUNTER'])
           if message[0] == 0x2F6:
             self.assertEqual(h.decode(message[0], message[1])['MDD_DECEL_CONTROL_REQ'], 1)
@@ -221,20 +226,22 @@ class TestPsaLongitudinalSafety(unittest.TestCase):
     h = LongitudinalHarness()
     h.activate()
     counters = []
-    # Route 58 requested about -1.84; preserve it, then exercise the new limit,
-    # continuous light braking and immediate release on a positive target.
-    for requested, applied, encoded, braking in ((-1.84, -1.84, -1.85, 1), (-2.05, -2, -2, 1),
-                                                 (-0.49, -0.49, -0.5, 1), (0, 0, 0, 1), (0.01, 0.01, 2.05, 0)):
+    h.cs.out.vEgoRaw = h.cs.out.vEgo = 15.
+    h.cs.out.standstill = False
+    applied = 0.
+    for requested, demand, braking in ((-1.84, -1.888, 1), (-2.05, -2, 1), (-0.49, -0.539, 1), (0, 0, 1), (0.01, 0.01, 0)):
       for _ in range(20):
+        applied = max(demand, (10 * applied + demand) / 11)
+        encoded = applied if braking else 2.05
         h.cc.actuators.accel = requested
         output, messages = h.step()
-        self.assertAlmostEqual(output.accel, applied)
+        self.assertAlmostEqual(output.accel, applied, places=5)
         for message in messages:
           if message[0] in RADAR_IDS:
             self.assertTrue(self.tx(message), (requested, message))
           if message[0] == 0x2B6:
             values = h.decode(message[0], message[1])
-            self.assertAlmostEqual(values['MDD_DESIRED_DECELERATION'], encoded)
+            self.assertAlmostEqual(values['MDD_DESIRED_DECELERATION'], encoded, delta=0.02501)
             self.assertEqual(values['MDD_DECEL_CONTROL_REQ'], braking)
             self.assertEqual(values['WHEEL_TORQUE_REQUEST'], 1 - braking)
             counters.append(values['COUNTER'])

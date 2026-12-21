@@ -1190,7 +1190,12 @@ class SafetyTest(SafetyTestBase):
         # TODO: this should be blocked
         if current_test in ["TestNissanSafety", "TestNissanSafetyAltEpsBus", "TestNissanLeafSafety"] and [addr, bus] in self.TX_MSGS:
           continue
-        self.assertFalse(self._tx(msg), f"transmit of {addr=:#x} {bus=} from {test_name} during {current_test} was allowed")
+        # ELM327's diagnostic range overlaps PSA's zero-filled supervision heartbeat.
+        if (current_test, test_name, addr, bus) == ("TestPsaStockSafety", "TestElm327", 0x796, 1):
+          self.assertIn([addr, bus], self.TX_MSGS)
+          self.assertTrue(self._tx(msg))
+        else:
+          self.assertFalse(self._tx(msg), f"transmit of {addr=:#x} {bus=} from {test_name} during {current_test} was allowed")
 
 
 @add_regen_tests

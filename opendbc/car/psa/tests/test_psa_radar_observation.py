@@ -64,9 +64,10 @@ def test_adas_parser_monitors_optional_2f6_and_4f6_without_can_valid_requirement
 def test_dashcam_keeps_stock_artiv_enabled():
   from opendbc.car.psa.carcontroller import CarController
 
-  cp = CarInterface.get_non_essential_params(CAR.PSA_PEUGEOT_3008)
+  cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
+  assert cp.openpilotLongitudinalControl
+  cp.dashcamOnly = True
   cp_sp = CarInterface.get_non_essential_params_sp(cp, CAR.PSA_PEUGEOT_3008)
-  assert cp.dashcamOnly
   controller = CarController({Bus.main: "psa_aee2010_r3"}, cp, cp_sp)
   assert not controller.longitudinal_enabled
   cs = SimpleNamespace(eps_active=False, out=structs.CarState())
@@ -74,4 +75,4 @@ def test_dashcam_keeps_stock_artiv_enabled():
   for frame in (0, 100, 1_000, 10_000):
     controller.frame = frame
     _, can_sends = controller.update(structs.CarControl().as_reader(), structs.CarControlSP(), cs, 0)
-    assert not any(msg.address == 0x6B6 for msg in can_sends)
+    assert all(addr != 0x6B6 for addr, _, _ in can_sends)

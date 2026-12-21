@@ -717,7 +717,14 @@ class CarController(CarControllerBase):
                 self._maybe_request_eps_takeover(CS.out.vEgo, actuators.curvature)
 
               # brake: the panda safety refuses non-zero torque, release like an override
-              if CS.out.steeringPressed or CS.out.brakePressed:
+              # A sudden opposing input can lower the driver limit faster than
+              # the normal 100 Hz ramp can follow, before steeringPressed settles.
+              # Release like an override rather than send a rejected command.
+              opposing = -CS.out.steeringTorque if self.apply_torque_scaled_last > 0 else CS.out.steeringTorque
+              driver_limit = self.params.STEER_MAX + (self.params.STEER_DRIVER_ALLOWANCE -
+                             opposing * self.params.STEER_DRIVER_FACTOR) * self.params.STEER_DRIVER_MULTIPLIER
+              ramp_exceeds_limit = abs(self.apply_torque_scaled_last) - self.params.STEER_DELTA_DOWN > max(0, driver_limit)
+              if CS.out.steeringPressed or CS.out.brakePressed or ramp_exceeds_limit:
                 # If the driver is applying torque, give up the assist torque to avoid fighting the driver.
                 self.apply_torque_factor = 0
                 apply_new_torque_scaled = 0
@@ -855,6 +862,7 @@ class CarController(CarControllerBase):
             can_sends.append(CanData(0x6B6, b'\x02\x3e\x00', PSA_ADAS_BUS))
             self.radar_last_tester_present_nanos = now_nanos
       elif self.radar_active:
+        first_radar_msg = len(can_sends)
         radar_frame = self.frame - self.radar_started_frame
         lead_data = None
         if radar_frame % 2 == 0:  # 50 Hz
@@ -934,6 +942,11 @@ class CarController(CarControllerBase):
           if radar_frame > 0:
             can_sends.append(CanData(0x6B6, b'\x02\x3e\x00', PSA_ADAS_BUS))
             self.radar_last_tester_present_nanos = now_nanos
+        # The fixed-cadence fallback needs the same TX timestamps as the
+        # phase-aligned path. Only actual bus echoes refresh the watchdog.
+        for address, _, bus in can_sends[first_radar_msg:]:
+          if bus == PSA_ADAS_BUS and address in RADAR_IDS:
+            self._mark_radar_tx(address, now_nanos)
 
     if self.car_fingerprint in (CAR.PSA_PEUGEOT_3008,CAR.PSA_CITROEN_C4_SPACETOURER):
       if not lat_active:

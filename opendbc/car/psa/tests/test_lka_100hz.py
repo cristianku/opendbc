@@ -230,10 +230,12 @@ class TestDriverTorqueStandard(unittest.TestCase):
           h.step()
         sign = 1 if torque_request > 0 else -1
         h.set_driver_torque(-sign * 60)
-        for _ in range(100):
-          f, t, fa, st = h.step()
+        _, t, fa, _ = h.step()
+        self.assertEqual((t, fa), (0, 0))
         # STEER_MAX + (ALLOWANCE - 60 * 3) * MULTIPLIER = 150 - 130 = 20
-        self.assertLessEqual(abs(t * fa / 100), 20.5)
+        for _ in range(99):
+          _, t, fa, _ = h.step()
+          self.assertLessEqual(abs(t * fa / 100), 20.5)
 
 
 if __name__ == "__main__":

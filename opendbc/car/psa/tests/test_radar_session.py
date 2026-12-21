@@ -293,6 +293,9 @@ class TestRadarSession(unittest.TestCase):
       cc.actuators.accel = 2.0 if (frame // 20) % 2 else -3.0
       cc.hudControl.leadVisible = True
       _, sent = self.controller.update(cc.as_reader(), structs.CarControlSP(), self.cs, round(now * 1e9))
+      for address, payload, _ in sent:
+        if address == 0x2B6:
+          self.assertEqual(payload[3], 3 if gear == 'drive' else 2)
       self.assertTrue(self.radar.radar_active, f'frame {frame}, {gear}, stationary={stationary}')
       self.assertIsNone(self.radar.radar_stop_reason)
       self.assertFalse(self.controller.longitudinal_active)
@@ -314,7 +317,6 @@ class TestRadarSession(unittest.TestCase):
         self.assertEqual(data[7], 0)
       elif addr == 0x2B6:
         self.assertEqual(data[:3], bytes.fromhex('fe0000'))
-        self.assertEqual(data[3], 2)  # All phases are below the Waiting speed threshold.
         self.assertEqual(data[4:6], bytes(2))
         self.assertEqual(data[6] & ~0x40, 3)  # Only the recorded alternating bit may change.
         self.assertEqual((data[6] >> 6) & 1, (data[7] >> 4) & 1)

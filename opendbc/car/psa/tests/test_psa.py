@@ -64,7 +64,7 @@ def test_disable_radar_programming_session():
 
 # [artiv probe] - START
 def _artiv_test_controller(platform=CAR.PSA_PEUGEOT_3008):
-  cp = CarInterface.get_non_essential_params(platform)
+  cp = CarInterface.get_params(platform, {bus: {} for bus in range(3)}, [], True, False, False)
   cp_sp = CarInterface.get_non_essential_params_sp(cp, platform)
   controller = psa_carcontroller.CarController({Bus.main: 'psa_aee2010_r3'}, cp, cp_sp)
   cs = SimpleNamespace(eps_active=False, out=structs.CarState())
@@ -87,16 +87,16 @@ def test_artiv_requests_programming_once_after_stationary_wait():
     sent.extend((frame, msg[2], msg[1]) for msg in _artiv_messages_at(controller, cs, frame))
 
   assert sent == [
-    (1000, 1, b"\x02\x10\x02"),
+    (100, 1, b"\x02\x10\x02"),
   ]
 
 
-def test_artiv_waits_again_after_moving_without_bursting_or_restarting():
+def test_artiv_wait_counts_valid_can_frames_even_in_motion():
   controller, cs = _artiv_test_controller()
-  for frame, stationary in ((0, True), (500, False), (1000, False), (1999, True)):
+  for frame, stationary in ((0, True), (1, False), (98, True), (99, False)):
     assert not _artiv_messages_at(controller, cs, frame, stationary)
 
-  msgs = _artiv_messages_at(controller, cs, 2000)
+  msgs = _artiv_messages_at(controller, cs, 100, False)
   assert [(msg[2], msg[1]) for msg in msgs] == [(1, b"\x02\x10\x02")]
 
   for frame, stationary in ((2250, False), (7000, False), (7499, True)):
@@ -106,16 +106,16 @@ def test_artiv_waits_again_after_moving_without_bursting_or_restarting():
     assert not _artiv_messages_at(controller, cs, frame)
 
 
-def test_artiv_restarts_stationary_wait_after_invalid_can():
+def test_artiv_restarts_wait_after_invalid_can():
   controller, cs = _artiv_test_controller()
   assert not _artiv_messages_at(controller, cs, 1000, can_valid=False)
-  assert not _artiv_messages_at(controller, cs, 1999)
-  assert [msg.dat for msg in _artiv_messages_at(controller, cs, 2000)] == [b"\x02\x10\x02"]
+  assert not _artiv_messages_at(controller, cs, 1099)
+  assert [data for _, data, _ in _artiv_messages_at(controller, cs, 1100)] == [b"\x02\x10\x02"]
 
 
 def test_artiv_programming_is_not_enabled_for_other_psa_platforms():
   for platform in CAR:
-    if platform != CAR.PSA_PEUGEOT_3008:
+    if platform not in {CAR.PSA_CITROEN_C4_SPACETOURER, CAR.PSA_PEUGEOT_3008}:
       controller, cs = _artiv_test_controller(platform)
       for frame in (200, 1000, 1500, 10000):
         assert not _artiv_messages_at(controller, cs, frame)
