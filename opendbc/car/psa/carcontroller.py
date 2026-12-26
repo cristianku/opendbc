@@ -1,9 +1,11 @@
 from opendbc.can.packer import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, structs, DT_CTRL
-from opendbc.car.lateral import apply_driver_steer_torque_limits
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.can_definitions import CanData
 from opendbc.car.psa.psacan import (
+  create_angle_steering,
   create_lka_steering,
   create_request_takeover,
   create_resume_acc,
@@ -15,7 +17,7 @@ from opendbc.car.psa.psacan import (
   create_HS2_SUPV_ARTIV_796,
   
 )
-from opendbc.car.psa.values import CarControllerParams, CAR, LKAS_LIMITS, PSA_ADAS_BUS
+from opendbc.car.psa.values import AngleControllerParams, CarControllerParams, CAR, LKAS_LIMITS, PSA_ADAS_BUS
 from numpy import interp
 from opendbc.car.psa.values import LongitudinalParams, PSA_LONG_CONTROL
 from opendbc.car.common.filter_simple import FirstOrderFilter
@@ -113,11 +115,22 @@ def should_request_eps_takeover(elapsed, v_ego, current_curvature, takeover_req_
 
   return not (deadline_covered and straight_at_deadline)
 
+
+def get_safety_CP():
+  # use PSA_PEUGEOT_208 for lateral limiting to match safety
+  from opendbc.car.psa.interface import CarInterface
+  return CarInterface.get_non_essential_params("PSA_PEUGEOT_208")
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     CarControllerBase.__init__(self, dbc_names, CP)
     self.latActiveLast = False
     self.packer = CANPacker(dbc_names[Bus.main])
+    if CP.carFingerprint in (CAR.PSA_PEUGEOT_208, CAR.PSA_PEUGEOT_508):
+      self.apply_angle_last = 0
+      self.lat_active = False
+      self.VM = VehicleModel(get_safety_CP())
     self.apply_torque_scaled_last = 0
     self.apply_torque_factor = 0
     self.status = 2
@@ -126,13 +139,15 @@ class CarController(CarControllerBase):
     # Shared latch for both the pre-rearm warning and an immediate curve warning during EPS reactivation.
     self.takeover_req_already_sent = False
     # modelV2 is used for curve prediction and as a lead fallback; radarState provides dRel/vRel directly.
-    self.model_sm = messaging.SubMaster(['modelV2', 'radarState']) if messaging is not None else None
+    self.model_sm = None
+    if messaging is not None and CP.carFingerprint in (CAR.PSA_PEUGEOT_3008, CAR.PSA_CITROEN_C4_SPACETOURER):
+      self.model_sm = messaging.SubMaster(['modelV2', 'radarState'])
 
     self.car_fingerprint = CP.carFingerprint
     self.params = CarControllerParams(CP)
     self.longitudinal_profile = self.car_fingerprint in (CAR.PSA_PEUGEOT_3008,CAR.PSA_CITROEN_C4_SPACETOURER) and CP.openpilotLongitudinalControl
     self.longitudinal_enabled = (self.longitudinal_profile and not CP.dashcamOnly and not CP.passive
-                                 and any(c.safetyModel == structs.CarParams.SafetyModel.psa and c.safetyParam & PSA_LONG_CONTROL
+                                 and any(c.safetyModel == structs.CarParams.SafetyModel.psa and c.safetyParam == PSA_LONG_CONTROL
                                          for c in CP.safetyConfigs))
     self.longitudinal_active = False
     self.acc_on_hold = False
@@ -644,7 +659,42 @@ class CarController(CarControllerBase):
       self.takeover_req = 1
       self.takeover_req_already_sent = True
 
+  def _update_angle(self, CC, CS):
+    can_sends = []
+    actuators = CC.actuators
+
+    # lateral control
+    if self.frame % AngleControllerParams.STEER_STEP == 0:
+      # EPS releases on driver override: track measured angle without torque so command stays synced with wheel
+      # don't take over a curve beyond the lateral accel limit, safety would block the unwind
+      max_angle = get_max_angle_vm(max(CS.out.vEgoRaw, 1), self.VM, AngleControllerParams)
+      within_limits = self.lat_active or max(abs(self.apply_angle_last), abs(CS.out.steeringAngleDeg)) < max_angle
+      self.lat_active = CC.latActive and not (CS.out.steeringPressed and not CS.eps_active) and within_limits
+      target_angle = actuators.steeringAngleDeg if CS.eps_active else CS.out.steeringAngleDeg
+      apply_angle = apply_steer_angle_limits_vm(target_angle, self.apply_angle_last, CS.out.vEgoRaw,
+                                                CS.out.steeringAngleDeg, self.lat_active, AngleControllerParams, self.VM)
+
+      # EPS disengages on steering override, activation sequence 2->3->4 to re-engage
+      # STATUS  -  0: UNAVAILABLE, 1: UNSELECTED, 2: READY, 3: AUTHORIZED, 4: ACTIVE
+      if not self.lat_active:
+        self.status = 2
+      elif not CS.eps_active and not CS.out.steeringPressed:
+        self.status = 2 if self.status == 4 else self.status + 1
+      else:
+        self.status = 4
+
+      can_sends.append(create_angle_steering(self.packer, self.lat_active, apply_angle, self.status))
+
+      self.apply_angle_last = apply_angle
+
+    new_actuators = actuators.as_builder()
+    new_actuators.steeringAngleDeg = self.apply_angle_last
+    self.frame += 1
+    return new_actuators, can_sends
+
   def update(self, CC, CS, now_nanos):
+    if self.car_fingerprint in (CAR.PSA_PEUGEOT_208, CAR.PSA_PEUGEOT_508):
+      return self._update_angle(CC, CS)
     can_sends = []
     actuators = CC.actuators
     temp_driverSteeringTorque = 0
@@ -690,7 +740,14 @@ class CarController(CarControllerBase):
                 self._maybe_request_eps_takeover(CS.out.vEgo, actuators.curvature)
 
               # brake: the panda safety refuses non-zero torque, release like an override
-              if CS.out.steeringPressed or CS.out.brakePressed:
+              # A sudden opposing input can lower the driver limit faster than
+              # the normal 100 Hz ramp can follow, before steeringPressed settles.
+              # Release like an override rather than send a rejected command.
+              opposing = -CS.out.steeringTorque if self.apply_torque_scaled_last > 0 else CS.out.steeringTorque
+              driver_limit = self.params.STEER_MAX + (self.params.STEER_DRIVER_ALLOWANCE -
+                             opposing * self.params.STEER_DRIVER_FACTOR) * self.params.STEER_DRIVER_MULTIPLIER
+              ramp_exceeds_limit = abs(self.apply_torque_scaled_last) - self.params.STEER_DELTA_DOWN > max(0, driver_limit)
+              if CS.out.steeringPressed or CS.out.brakePressed or ramp_exceeds_limit:
                 # If the driver is applying torque, give up the assist torque to avoid fighting the driver.
                 self.apply_torque_factor = 0
                 apply_new_torque_scaled = 0
@@ -827,6 +884,7 @@ class CarController(CarControllerBase):
             can_sends.append(CanData(0x6B6, b'\x02\x3e\x00', PSA_ADAS_BUS))
             self.radar_last_tester_present_nanos = now_nanos
       elif self.radar_active:
+        first_radar_msg = len(can_sends)
         radar_frame = self.frame - self.radar_started_frame
         lead_data = None
         if radar_frame % 2 == 0:  # 50 Hz
@@ -906,6 +964,11 @@ class CarController(CarControllerBase):
           if radar_frame > 0:
             can_sends.append(CanData(0x6B6, b'\x02\x3e\x00', PSA_ADAS_BUS))
             self.radar_last_tester_present_nanos = now_nanos
+        # The fixed-cadence fallback needs the same TX timestamps as the
+        # phase-aligned path. Only actual bus echoes refresh the watchdog.
+        for address, _, bus in can_sends[first_radar_msg:]:
+          if bus == PSA_ADAS_BUS and address in RADAR_IDS:
+            self._mark_radar_tx(address, now_nanos)
 
     if self.car_fingerprint in (CAR.PSA_PEUGEOT_3008,CAR.PSA_CITROEN_C4_SPACETOURER):
       if not lat_active:

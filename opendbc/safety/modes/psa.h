@@ -1,7 +1,7 @@
 #ifndef SAFETY_MODES_PSA_H
 #define SAFETY_MODES_PSA_H
 
-// #include "opendbc/safety/declarations.h"
+#include "opendbc/safety/declarations.h"
 
 #define PSA_STEERING              757U  // RX from XXX, driver torque
 #define PSA_STEERING_ALT          773U  // RX from EPS, steering angle
@@ -27,6 +27,22 @@
 #define PSA_CAM_BUS  2U
 
 #define PSA_LONG_CONTROL 1U  // safetyParam; matches opendbc/car/psa/values.py
+#define PSA_ANGLE_MAIN_BUS 2U
+#define PSA_ANGLE_CAM_BUS 4U
+
+static bool psa_angle_control(void) {
+  return (safety_setup.current_safety_param == PSA_ANGLE_MAIN_BUS) || (safety_setup.current_safety_param == PSA_ANGLE_CAM_BUS);
+}
+
+#define PSA_RX_CHECKS(angle_bus) \
+  {.msg = {{PSA_HS2_DAT_MDD_CMD_452, PSA_ADAS_BUS, 6, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* cruise state */ \
+  {.msg = {{PSA_HS2_DYN_ABR_38D, PSA_MAIN_BUS, 8, 25U, .max_counter = 15U}, { 0 }, { 0 }}},  /* speed */ \
+  {.msg = {{PSA_STEERING_ALT, (angle_bus), 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* steering angle */ \
+  {.msg = {{PSA_STEERING, PSA_MAIN_BUS, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* driver torque */ \
+  {.msg = {{PSA_DRIVER, PSA_CAM_BUS, 6, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true},  /* gas pedal, length varies by car */ \
+           {PSA_DRIVER, PSA_CAM_BUS, 7, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}}, \
+  {.msg = {{PSA_DAT_BSI, PSA_CAM_BUS, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* brake */
+
 // Shared checks; the gas source is selected separately for each profile.
 #define PSA_COMMON_RX_CHECKS \
   {.msg = {{PSA_HS2_DAT_MDD_CMD_452, PSA_ADAS_BUS, 6, 20U, .max_counter = 15U, .ignore_quality_flag = true}, {0}, {0}}}, \
@@ -84,12 +100,11 @@ static uint32_t psa_get_checksum(const CANPacket_t *msg) {
   return chksum;
 }
 
-// static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, int chk_pos) {
-static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, int chk_pos, bool chk_high_nibble) {
-  int len = GET_LEN(msg);
+static uint8_t _psa_compute_checksum(const CANPacket_t *msg, uint8_t chk_ini, uint32_t chk_pos, bool chk_high_nibble) {
+  uint32_t len = GET_LEN(msg);
 
   uint8_t sum = 0;
-  for (int i = 0; i < len; i++) {
+  for (uint32_t i = 0U; i < len; i++) {
     uint8_t b = msg->data[i];
 
     if (i == chk_pos) {
@@ -133,14 +148,24 @@ static uint32_t psa_compute_checksum(const CANPacket_t *msg) {
   return chk;
 }
 
+static bool psa_get_quality_flag_valid(const CANPacket_t *msg) {
+  // Only PSA_HS2_DYN_ABR_38D has quality flag checks enabled.
+  return GET_BYTES_BE(msg, 0, 2) != 0xFFFFU;  // VITESSE_VEHICULE_ROUES != Invalid
+}
+
 static void psa_rx_hook(const CANPacket_t *msg) {
+  if (psa_angle_control() && msg_matches(msg, PSA_HS2_DYN_ABR_38D, PSA_MAIN_BUS)) {
+    uint32_t speed = GET_BYTES_BE(msg, 0, 2);
+    safety.vehicle_moving = speed > 0U;
+    UPDATE_VEHICLE_SPEED((float)speed * 0.01f * KPH_TO_MS);
+  }
 
   if (msg->bus == PSA_MAIN_BUS) {
     if (safety_setup.psa_long_control && (msg->addr == PSA_DYN5_CMM)) {
       safety.gas_pressed = msg->data[2] > 0U; // P334_ACCPed_Position, same source as carstate.py
     }
     // Wheel speeds from Dyn4_FRE - calculate average like carstate.py parse_wheel_speeds
-    if (msg->addr == PSA_DYN4_FRE) {
+    if (!psa_angle_control() && (msg->addr == PSA_DYN4_FRE)) {
       int fl = (msg->data[0] << 8) | msg->data[1];  // P263_VehV_VPsvValWhlFrtL
       int fr = (msg->data[2] << 8) | msg->data[3];  // P264_VehV_VPsvValWhlFrtR
       int rl = (msg->data[4] << 8) | msg->data[5];  // P265_VehV_VPsvValWhlBckL
@@ -186,8 +211,41 @@ static void psa_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+static bool psa_angle_tx_hook(const CANPacket_t *msg) {
+  static const AngleSteeringLimits PSA_STEERING_LIMITS = {
+    .max_angle = 3900,
+    .angle_deg_to_can = 10.0f,
+    .frequency = 20U,
+  };
+
+  // NOTE: based off PSA_PEUGEOT_208 to match openpilot
+  static const AngleSteeringParams PSA_STEERING_PARAMS = {
+    .slip_factor = -0.0006603473577153204f,  // calc_slip_factor(VM)
+    .steer_ratio = 17.6f,
+    .wheelbase = 2.54f,
+  };
+
+  // The TX list dispatches only PSA_LANE_KEEP_ASSIST on PSA_MAIN_BUS to this hook.
+  // Require DRIVE and LXA_ACTIVATION even at zero angle, so a torque release
+  // cannot be reinterpreted as an active angle request.
+  if (!GET_BIT(msg, 6U) || !GET_BIT(msg, 40U) || ((GET_BYTES_BE(msg, 3, 2) >> 5) != 0U)) {
+    return false;
+  }
+  // SET_ANGLE
+  int desired_angle = to_signed(GET_BYTES_BE(msg, 6, 2) >> 2, 14);
+  // TORQUE_FACTOR
+  bool lka_active = (msg->data[5] >> 1) != 0U;
+
+  return !steer_angle_cmd_checks_vm(desired_angle, lka_active, PSA_STEERING_LIMITS, PSA_STEERING_PARAMS);
+}
+
 static bool psa_tx_hook(const CANPacket_t *msg) {
-  // SAFETY_UNUSED(msg);
+  if (psa_angle_control()) {
+    return psa_angle_tx_hook(msg);
+  }
+  if (safety_setup.current_safety_param > PSA_LONG_CONTROL) {
+    return false;  // Unknown or mixed profiles must not dispatch to torque control.
+  }
   bool tx = true;
   static const TorqueSteeringLimits PSA_STEERING_LIMITS = {
     .max_torque = 150,
@@ -249,7 +307,11 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
          (!decel_req || longitudinal_allowed) && (psa_get_checksum(msg) == psa_compute_checksum(msg));
   }
 
-  // // Safety check for LKA
+  // The ARTIV supervision heartbeat overlaps the ELM327 diagnostic range.
+  if (msg->addr == PSA_HS2_SUPV_ARTIV_796) {
+    tx = (GET_BYTES_LE(msg, 0, 4) == 0U) && (GET_BYTES_LE(msg, 4, 4) == 0U);
+  }
+
   if (msg->addr == PSA_LANE_KEEP_ASSIST) {
     // TORQUE: 31|11@0-
     int desired_torque = (msg->data[3] << 3) | (msg->data[4] >> 5);
@@ -324,7 +386,20 @@ static bool psa_tx_hook(const CANPacket_t *msg) {
 }
 
 static safety_config psa_init(uint16_t param) {
-  safety_setup.psa_long_control = GET_FLAG(param, PSA_LONG_CONTROL);
+  safety_setup.psa_long_control = param == PSA_LONG_CONTROL;
+  if (psa_angle_control()) {
+    static const CanMsg PSA_ANGLE_TX_MSGS[] = {
+      {PSA_LANE_KEEP_ASSIST, PSA_MAIN_BUS, 8, .check_relay = true},
+    };
+    static const RxCheck psa_angle_main_rx_checks[] = {
+      PSA_RX_CHECKS(PSA_MAIN_BUS)
+    };
+    static const RxCheck psa_angle_cam_rx_checks[] = {
+      PSA_RX_CHECKS(PSA_CAM_BUS)
+    };
+    return (param == PSA_ANGLE_CAM_BUS) ? BUILD_SAFETY_CFG(psa_angle_cam_rx_checks, PSA_ANGLE_TX_MSGS) :
+                                         BUILD_SAFETY_CFG(psa_angle_main_rx_checks, PSA_ANGLE_TX_MSGS);
+  }
   static const CanMsg PSA_TX_MSGS[] = {
     {PSA_LANE_KEEP_ASSIST, PSA_MAIN_BUS, 8, .check_relay = true}, // EPS steering
     {PSA_IS_DAT_DIRA, PSA_CAM_BUS, 4, .check_relay = false}, // hold steering wheel
@@ -336,7 +411,6 @@ static safety_config psa_init(uint16_t param) {
     {PSA_HS2_SUPV_ARTIV_796, PSA_ADAS_BUS, 8, .check_relay = false},    // radar emulation
     {PSA_HS2_DAT_ARTIV_V2_4F6, PSA_ADAS_BUS, 5, .check_relay = false},  // radar emulation
     {PSA_HS2_DYN1_MDD_ETAT_2B6, PSA_ADAS_BUS, 8, .check_relay = false}, // radar emulation
-    {PSA_HS2_DYN_MDD_ETAT_2F6, PSA_ADAS_BUS, 8, .check_relay = false},  // radar emulation
   };
 
   // Require the physical 100 Hz pedal for the 3008 longitudinal profile; do not
@@ -364,6 +438,7 @@ const safety_hooks psa_hooks = {
   .get_counter = psa_get_counter,
   .get_checksum = psa_get_checksum,
   .compute_checksum = psa_compute_checksum,
+  .get_quality_flag_valid = psa_get_quality_flag_valid,
 };
 
 #endif

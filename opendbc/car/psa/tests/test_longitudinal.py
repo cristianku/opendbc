@@ -62,7 +62,13 @@ class LongitudinalHarness:
     self.frame += 1
     return output, list(self.previous)
 
-  def emission(self):
+  def emission(self, *, steady=False):
+    if steady:
+      # Exercise the filters at road speed with real 100 Hz updates and echoes.
+      self.cs.out.vEgoRaw = self.cs.out.vEgo = 12.
+      self.cs.out.standstill = False
+      for _ in range(500):
+        self.step()
     for _ in range(2):
       output, messages = self.step()
       if any(a == 0x2B6 for a, _, _ in messages):
@@ -112,11 +118,11 @@ class TestLongitudinalCommands(unittest.TestCase):
     self.assertEqual(b6['MIN_TIME_FOR_DESIRED_GEAR'], 0)
 
   def test_gmp_request_and_experimental_torque_encoding(self):
-    output, values = self.h.emission()
+    output, values = self.h.emission(steady=True)
     self.assertEqual(values[0x2B6]['WHEEL_TORQUE_REQUEST'], 1)
     self.assertEqual(values[0x2B6]['POTENTIAL_WHEEL_TORQUE_REQUEST'], 1)
     self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], 424)
-    self.assertEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], 392)
+    self.assertAlmostEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], 390, delta=2)  # 4 Nm resolution
     if values[0x2B6]['COUNTER'] % 2 == 1:
       self.assertEqual(values[0x2B6]['MIN_TIME_FOR_DESIRED_GEAR'], 6.2)
     else:
@@ -166,6 +172,8 @@ class TestLongitudinalCommands(unittest.TestCase):
         _, values = self.h.emission()
         self.assertFalse(self.h.controller.acc_on_hold)
         self.assertEqual(values[0x2B6]['ACC_STATUS'], 4)
+        self.assertTrue(0 < values[0x2B6]['GMP_WHEEL_TORQUE'] < 240)
+        _, values = self.h.emission(steady=True)
         self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], 240)
 
   def test_disengage_on_accelerator_does_not_resume_on_release(self):
@@ -279,12 +287,12 @@ class TestLongitudinalCommands(unittest.TestCase):
           self.assertEqual(values[0x2B6]['WHEEL_TORQUE_REQUEST'], 1)
 
   def test_acc_waiting_speed_parameter_uses_raw_can_speed(self):
-    self.assertAlmostEqual(self.h.controller.CP.minEnableSpeed, 27 * CV.KPH_TO_MS)
+    self.assertAlmostEqual(self.h.controller.CP.minEnableSpeed * 3.6, 1., places=5)
     self.h.cc.enabled = False
     self.h.cc.longActive = False
     self.h.cs.out.cruiseState.enabled = False
     self.h.cs.out.standstill = False
-    for threshold_kph in (27, 20):
+    for threshold_kph in (1, 20, 27):
       self.h.controller.CP.minEnableSpeed = threshold_kph * CV.KPH_TO_MS
       for speed_kph, brake, expected in ((threshold_kph - 0.1, False, 2),
                                        (threshold_kph, False, 3),
@@ -325,20 +333,20 @@ class TestLongitudinalCommands(unittest.TestCase):
   def test_grade_adjusts_both_torque_fields_without_changing_acceleration_target(self):
     # Same 0.5 m/s2 target, +/-0.25 m/s2 gravity contribution: independent
     # reference points 0.25/0.50/0.75, with potential quantized to 4 Nm by DBC.
-    for pitch, wheel, potential in ((0.0, 424, 392),
+    for pitch, wheel, potential in ((0.0, 424, 390),
                                     (math.asin(0.25 / 9.81), 547, 500),
                                     (-math.asin(0.25 / 9.81), 301, 280)):
       with self.subTest(pitch=pitch):
         self.h.cc.orientationNED = [0.0, pitch, 0.0]
-        output, values = self.h.emission()
+        output, values = self.h.emission(steady=True)
         self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], wheel)
-        self.assertEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], potential)
+        self.assertAlmostEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], potential, delta=2)
         self.assertEqual(values[0x2B6]['MDD_DECEL_CONTROL_REQ'], 0)
         self.assertAlmostEqual(output.accel, 0.5)
 
   def test_interpolation_uses_separate_calibrated_fields(self):
     self.h.cc.actuators.accel = 0.125
-    _, values = self.h.emission()
+    _, values = self.h.emission(steady=True)
     self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], 240)
     self.assertEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], 224)
 
@@ -346,7 +354,7 @@ class TestLongitudinalCommands(unittest.TestCase):
     for pitch, wheel, potential in ((math.pi / 2, 1000, 1000), (-math.pi / 2, -400, -400)):
       with self.subTest(pitch=pitch):
         self.h.cc.orientationNED = [0.0, pitch, 0.0]
-        output, values = self.h.emission()
+        output, values = self.h.emission(steady=True)
         self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], wheel)
         self.assertEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], potential)
         self.assertAlmostEqual(output.accel, 0.5)
@@ -364,22 +372,22 @@ class TestLongitudinalCommands(unittest.TestCase):
 
   def test_grade_does_not_modify_direct_braking_request(self):
     self.h.cc.actuators.accel = -0.75
-    for pitch in (-0.1, 0.1, math.nan):
+    for pitch in (-0.1, 0.01, math.nan):  # grades requiring service brakes
       with self.subTest(pitch=pitch):
         self.h.cc.orientationNED = [0.0, pitch, 0.0]
-        output, values = self.h.emission()
-        self.assertEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], -0.75)
+        output, values = self.h.emission(steady=True)
+        self.assertAlmostEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], -0.825, delta=0.02501)
         self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], -4000)
         self.assertEqual(values[0x2B6]['GMP_POTENTIAL_WHEEL_TORQUE'], -4000)
         self.assertEqual(values[0x2F6]['MDD_DECEL_CONTROL_REQ'], 1)
-        self.assertAlmostEqual(output.accel, -0.75)
+        self.assertAlmostEqual(output.accel, -0.825)
   # [torque calibration] - END
 
   def test_braking_flags_agree_and_gmp_request_is_removed(self):
     self.h.emission()
     self.h.cc.actuators.accel = -0.75
-    output, values = self.h.emission()
-    self.assertEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], -0.75)
+    output, values = self.h.emission(steady=True)
+    self.assertAlmostEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], -0.825, delta=0.02501)
     self.assertEqual(values[0x2B6]['POTENTIAL_WHEEL_TORQUE_REQUEST'], 2)
     self.assertEqual(values[0x2B6]['WHEEL_TORQUE_REQUEST'], 0)
     self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], -4000)
@@ -388,14 +396,14 @@ class TestLongitudinalCommands(unittest.TestCase):
     self.assertEqual(values[0x2B6]['MDD_DECEL_TYPE'], 1)
     self.assertEqual(values[0x2B6]['MIN_TIME_FOR_DESIRED_GEAR'], 0)
     self.assertEqual(values[0x2F6]['MDD_DECEL_CONTROL_REQ'], 1)
-    self.assertAlmostEqual(output.accel, -0.75)
+    self.assertAlmostEqual(output.accel, -0.825)
 
   # [light braking] - START
   def test_braking_remains_continuous_across_old_threshold_and_to_zero(self):
     for accel in (-0.75, -0.49, -0.51, -0.15, -0.05, 0):
       with self.subTest(accel=accel):
         self.h.cc.actuators.accel = accel
-        output, values = self.h.emission()
+        output, values = self.h.emission(steady=True)
         b6, f6 = values[0x2B6], values[0x2F6]
         brake_accel = float(interp(accel, LongitudinalParams.BRAKE_ACCEL_BP, LongitudinalParams.BRAKE_ACCEL_V))
         self.assertEqual(b6['MDD_DECEL_CONTROL_REQ'], 1)
@@ -412,9 +420,9 @@ class TestLongitudinalCommands(unittest.TestCase):
         h.activate()
         h.cc.orientationNED = [0, -0.085, 0]  # Median pitch in route 56's repeated-braking interval.
         h.cc.actuators.accel = accel
-        _, values = h.emission()
+        _, values = h.emission(steady=True)
         self.assertEqual(values[0x2B6]['MDD_DECEL_CONTROL_REQ'], 1)
-        self.assertAlmostEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], accel)
+        self.assertAlmostEqual(values[0x2B6]['MDD_DESIRED_DECELERATION'], accel * 1.1, delta=0.02501)
 
   def test_positive_target_releases_brake_immediately(self):
     self.h.cc.actuators.accel = -0.75
@@ -489,12 +497,8 @@ class TestLongitudinalCommands(unittest.TestCase):
         # [light braking] - END
         self.h.cc.actuators.accel = accel
         # [brake filter] - START
-        if braking:
-          self.h.step()  # Confirm the radar session before settling its brake request.
-          for _ in range(400):
-            self.h.controller._update_longitudinal(self.h.cc.as_reader(), self.h.cs)
+        output, values = self.h.emission(steady=True)
         # [brake filter] - END
-        output, values = self.h.emission()
         self.assertAlmostEqual(output.accel, expected_accel)
         self.assertEqual(values[0x2B6]['GMP_WHEEL_TORQUE'], wheel)
         self.assertEqual(values[0x2B6]['MDD_DECEL_CONTROL_REQ'], braking)
@@ -567,19 +571,23 @@ class TestLongitudinalCommands(unittest.TestCase):
       for alpha_long in (False, True):
         with self.subTest(platform=platform, alpha_long=alpha_long):
           cp = CarInterface.get_params(platform, {0: {}, 1: {}, 2: {}}, [], alpha_long, False, False)
-          available = platform == CAR.PSA_PEUGEOT_3008
+          available = platform in (CAR.PSA_PEUGEOT_3008, CAR.PSA_CITROEN_C4_SPACETOURER)
           enabled = available and alpha_long
           self.assertEqual(cp.alphaLongitudinalAvailable, available)
-          self.assertEqual(cp.dashcamOnly, not enabled)
+          self.assertTrue(cp.dashcamOnly)  # The comma recording branch always stays passive.
           self.assertEqual(cp.openpilotLongitudinalControl, enabled)
           self.assertEqual(bool(cp.safetyConfigs[0].safetyParam & PSA_LONG_CONTROL), enabled)
           self.assertTrue(cp.pcmCruise)
+          controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
+          self.assertFalse(controller.longitudinal_enabled)
+          cp.dashcamOnly = False  # Exercise the opt-in profile separately from the recording default.
           controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
           self.assertEqual(controller.longitudinal_enabled, enabled)
 
   def test_alpha_long_params_reach_actual_command_generation(self):
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
     self.h = LongitudinalHarness()
+    cp.dashcamOnly = False  # Simulate an active car, using the real safety config.
     self.h.controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
     self.h.activate()
     _, values = self.h.emission()

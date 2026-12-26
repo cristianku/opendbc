@@ -3,8 +3,8 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.psa.carcontroller import CarController
 from opendbc.car.psa.carstate import CarState
-from opendbc.car.psa.values import CAR, LKAS_LIMITS
-from opendbc.car.psa.values import PSA_LONG_CONTROL
+from opendbc.car.psa.values import CAR, LKAS_LIMITS, PSA_LONG_CONTROL, PSASafetyFlags
+
 
 class CarInterface(CarInterfaceBase):
   CarState = CarState
@@ -37,6 +37,9 @@ class CarInterface(CarInterfaceBase):
       ret.steerLimitTimer = 0.1
       ret.steerAtStandstill = False
     else:
+      angle_bus = PSASafetyFlags.ANGLE_CAM_BUS if candidate == CAR.PSA_PEUGEOT_508 else PSASafetyFlags.ANGLE_MAIN_BUS
+      ret.safetyConfigs[0].safetyParam = angle_bus.value
+      ret.steerActuatorDelay = 0.3
       ret.steerAtStandstill = True
       ret.steerLimitTimer = 0.1
       ret.steerControlType = structs.CarParams.SteerControlType.angle

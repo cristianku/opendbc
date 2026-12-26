@@ -10,10 +10,10 @@ from opendbc.car.psa.tests.test_longitudinal import LongitudinalHarness
 class ModelFeed:
   """In-memory modelV2 input for the real controller and CAN encoder."""
   def __init__(self, distance):
-    self.seen = {'modelV2': True}
+    self.seen = dict(radarState=False, modelV2=True)
     self.valid = {'modelV2': True}
     self.alive = {'modelV2': True}
-    self.model = SimpleNamespace(leadsV3=[SimpleNamespace(x=[distance])])
+    self.model = SimpleNamespace(leadsV3=[SimpleNamespace(x=[distance], v=[10.])])
 
   def update(self, timeout):
     pass
@@ -30,9 +30,9 @@ class TestLeadDisplay(unittest.TestCase):
     h.cc.longActive = engaged
     h.cc.hudControl.leadVisible = True
     h.controller.model_sm = ModelFeed(distance)
+    h.cs.out.vEgoRaw = h.cs.out.vEgo = 10.
+    h.cs.out.standstill = False
     h.activate()
-    h.cs.out.vEgo = 10.0
-    h.cs.out.vEgoRaw = 10.0
     return h
 
   def assert_target(self, h, detected, position):
@@ -68,6 +68,8 @@ class TestLeadDisplay(unittest.TestCase):
 
   def test_visible_target_does_not_start_substitution_with_alpha_disabled(self):
     h = LongitudinalHarness(experimental=False)
+    h.cs.out.vEgoRaw = h.cs.out.vEgo = 12.
+    h.cs.out.standstill = False
     h.cc.hudControl.leadVisible = True
     h.controller.model_sm = ModelFeed(30)
     for _ in range(120):

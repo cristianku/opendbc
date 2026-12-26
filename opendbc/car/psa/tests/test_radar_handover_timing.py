@@ -14,6 +14,7 @@ RADAR_IDS = {0x2B6, 0x2F6, 0x4F6, 0x796}
 class TestRadarHandoverTiming(unittest.TestCase):
   def setUp(self):
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
+    cp.dashcamOnly = False  # These tests exercise the opted-in controller, not the recording default.
     self.controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
     self.cs = SimpleNamespace(eps_active=False, speed_kph=0.0, out=structs.CarState())
     self.cs.out.standstill = True

@@ -1,15 +1,38 @@
 from dataclasses import dataclass, field
+from enum import IntFlag, StrEnum
 
 from opendbc.car.structs import CarParams
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms
+from opendbc.car.lateral import AngleSteeringLimitsVM
 from opendbc.car.docs_definitions import CarDocs, CarHarness, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, uds
+from opendbc.car.vin import Vin
 
 Ecu = CarParams.Ecu
 
+
 PSA_ADAS_BUS = 1
 
-PSA_LONG_CONTROL = 1  # safetyParam bit selected by alpha_long on Peugeot 3008.
+# Keep the existing 3008/C4 safety params (0 and 1). Angle steering is a
+# separate profile, never an alias for longitudinal control.
+class PSASafetyFlags(IntFlag):
+  LONG_CONTROL = 1
+  ANGLE_MAIN_BUS = 2
+  ANGLE_CAM_BUS = 4
+
+
+PSA_LONG_CONTROL = PSASafetyFlags.LONG_CONTROL.value
+
+
+class AngleControllerParams:
+  STEER_STEP = 5  # 20 Hz
+
+  ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
+    390, # deg
+    MAX_LATERAL_ACCEL=3.0,  # m/s^2
+    MAX_ANGLE_RATE=12.5,  # deg/frame, 250°/s
+  )
+  STEER_DRIVER_ALLOWANCE = 0.5  # Driver intervention threshold, Nm
 
 
 class LongitudinalParams:
@@ -90,6 +113,11 @@ class CarControllerParams:
         self.EPS_REARM_PERIOD = self.EPS_REARM_PERIOD_C4_SPACETOURER
 
 
+class WMI(StrEnum):
+  PEUGEOT = "VR3"
+  OPEL = "VXK"
+
+
 @dataclass
 class PSACarDocs(CarDocs):
   package: str = "Adaptive Cruise Control (ACC) & Lane Assist"
@@ -101,16 +129,26 @@ class PSAPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {
     Bus.pt: 'psa_aee2010_r3',
   })
+  wmis: set[WMI] = field(default_factory=set)
+  lines: set[str] = field(default_factory=set)
+  years: set[str] = field(default_factory=set)
 
 
 class CAR(Platforms):
+  config: PSAPlatformConfig
+
   PSA_PEUGEOT_208 = PSAPlatformConfig(
     [PSACarDocs("Peugeot 208 2019-25")],
-    CarSpecs(wheelbase=2.73, steerRatio=17.6), # TODO: these are set to live learned Berlingo values
+    CarSpecs(wheelbase=2.54, steerRatio=17.6),
+    wmis={WMI.PEUGEOT, WMI.OPEL},
+    lines={"U"},  # 208, 2008, Corsa, Mokka
   )
   PSA_PEUGEOT_508 = PSAPlatformConfig(
-    [PSACarDocs("Peugeot 508 2019-23")],
-    CarSpecs(wheelbase=2.79, steerRatio=17.6), # TODO: set steerRatio
+    [PSACarDocs("Peugeot 508 2018-20")],
+    CarSpecs(wheelbase=2.79, steerRatio=17.6),
+    wmis={WMI.PEUGEOT},
+    lines={"F"},
+    years={"J", "K", "L"},  # 2018-20 only, a newer VR3F VIN can also be a 308 or 408
   )
   PSA_PEUGEOT_3008 = PSAPlatformConfig(
     [PSACarDocs("PEUGEOT 3008 2016-29")],
@@ -141,6 +179,20 @@ class LKAS_LIMITS:
   ENABLE_SPEED = 51     # kph
 
 
+def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
+  # the ABS only returns a serial number, so match on the VIN
+  vin_obj = Vin(vin)
+  line = vin_obj.vds[:1]
+  year = vin_obj.vis[:1]
+
+  candidates = set()
+  for platform in CAR:
+    if vin_obj.wmi in platform.config.wmis and line in platform.config.lines and (not platform.config.years or year in platform.config.years):
+      candidates.add(platform)
+
+  return {str(c) for c in candidates}
+
+
 FW_QUERY_CONFIG = FwQueryConfig(
   fw_version_regex=br"(?:[A-Z0-9 ]{13,20}|[\x00-\xff]{24})",
   requests=[request for bus in (0, 1, 2) for request in [
@@ -159,6 +211,7 @@ FW_QUERY_CONFIG = FwQueryConfig(
       obd_multiplexing=False,
     ),
   ]],
+  match_fw_to_car_fuzzy=match_fw_to_car_fuzzy,
   extra_ecus=[
     (Ecu.fwdRadar, 0x6B6, None),
     (Ecu.eps, 0x6B5, None),

@@ -3,43 +3,27 @@ from types import SimpleNamespace
 from opendbc.car import Bus, structs
 from opendbc.car.psa import carcontroller as psa_carcontroller
 from opendbc.car.psa.carcontroller import should_preempt_eps_rearm
-from opendbc.car.psa.carstate import CarState
 from opendbc.car.psa.interface import CarInterface
 from opendbc.car.psa.psacan import create_disable_radar
 from opendbc.car.psa.values import CAR, CarControllerParams, PSA_ADAS_BUS
 
 
-def test_synthetic_cruise_button_events_follow_stock_setpoint():
-  cs = CarState.__new__(CarState)
-  cs.synthetic_cruise_kph = None
-  cs.synthetic_cruise_button_pressed = False
-  cs.synthetic_cruise_button_type = structs.CarState.ButtonEvent.Type.unknown
-  cs.cruise_enabled_prev = False
+def test_stock_setpoint_changes_are_reported_through_pcm_cruise():
+  from opendbc.can.packer import CANPacker
 
-  assert cs._update_cruise_button_events(60, True) == []
-
-  events = cs._update_cruise_button_events(62, True)
-  assert [(event.type, event.pressed) for event in events] == [
-    (structs.CarState.ButtonEvent.Type.accelCruise, True),
-  ]
-  events = cs._update_cruise_button_events(62, True)
-  assert [(event.type, event.pressed) for event in events] == [
-    (structs.CarState.ButtonEvent.Type.accelCruise, False),
-  ]
-  assert cs.synthetic_cruise_kph == 61
-
-  events = cs._update_cruise_button_events(60, True)
-  assert [(event.type, event.pressed) for event in events] == [
-    (structs.CarState.ButtonEvent.Type.decelCruise, True),
-  ]
-  events = cs._update_cruise_button_events(60, True)
-  assert [(event.type, event.pressed) for event in events] == [
-    (structs.CarState.ButtonEvent.Type.decelCruise, False),
-  ]
-  assert cs.synthetic_cruise_kph == 60
-
-  assert cs._update_cruise_button_events(255, False) == []
-  assert cs.synthetic_cruise_kph is None
+  cp = CarInterface.get_non_essential_params(CAR.PSA_PEUGEOT_3008)
+  assert cp.pcmCruise
+  interface = CarInterface(cp)
+  interface.update([(0, [])])
+  packer = CANPacker('psa_aee2010_r3')
+  for frame, speed in enumerate((60, 62, 62, 60, 60, 255), 1):
+    msg = packer.make_can_msg('HS2_DAT_MDD_CMD_452', 1, {
+      'RVV_ACC_ACTIVATION_REQ': speed != 255, 'LONGITUDINAL_REGULATION_TYPE': 3, 'SPEED_SETPOINT': speed,
+    })
+    state = interface.update([(frame * 50_000_000, [msg])])
+    assert state.cruiseState.enabled == (speed != 255)
+    assert round(state.cruiseState.speed * 3.6) == speed
+    assert not state.buttonEvents
 
 
 # [artiv probe] - START
@@ -54,7 +38,8 @@ def test_disable_radar_programming_session():
 
 # [artiv probe] - START
 def _artiv_test_controller(platform=CAR.PSA_PEUGEOT_3008):
-  cp = CarInterface.get_non_essential_params(platform)
+  cp = CarInterface.get_params(platform, {bus: {} for bus in range(3)}, [], True, False, False)
+  cp.dashcamOnly = False  # Exercise the opted-in controller in isolation.
   controller = psa_carcontroller.CarController({Bus.main: 'psa_aee2010_r3'}, cp)
   cs = SimpleNamespace(eps_active=False, out=structs.CarState())
   return controller, cs
@@ -65,7 +50,7 @@ def _artiv_messages_at(controller, cs, frame, stationary=True, can_valid=True):
   cs.out.standstill = stationary
   cs.out.vEgo = 0.0 if stationary else 5.0
   cs.out.canValid = can_valid
-  _, can_sends = controller.update(structs.CarControl().as_reader(), cs, 0)
+  _, can_sends = controller.update(structs.CarControl().as_reader(), cs, frame * 10_000_000)
   return [msg for msg in can_sends if msg[0] == 0x6B6]
 
 
@@ -76,16 +61,16 @@ def test_artiv_requests_programming_once_after_stationary_wait():
     sent.extend((frame, msg[2], msg[1]) for msg in _artiv_messages_at(controller, cs, frame))
 
   assert sent == [
-    (1000, 1, b"\x02\x10\x02"),
+    (100, 1, b"\x02\x10\x02"),
   ]
 
 
-def test_artiv_waits_again_after_moving_without_bursting_or_restarting():
+def test_artiv_wait_counts_valid_can_frames_even_in_motion():
   controller, cs = _artiv_test_controller()
-  for frame, stationary in ((0, True), (500, False), (1000, False), (1999, True)):
+  for frame, stationary in ((0, True), (1, False), (98, True), (99, False)):
     assert not _artiv_messages_at(controller, cs, frame, stationary)
 
-  msgs = _artiv_messages_at(controller, cs, 2000)
+  msgs = _artiv_messages_at(controller, cs, 100, False)
   assert [(msg[2], msg[1]) for msg in msgs] == [(1, b"\x02\x10\x02")]
 
   for frame, stationary in ((2250, False), (7000, False), (7499, True)):
@@ -95,16 +80,16 @@ def test_artiv_waits_again_after_moving_without_bursting_or_restarting():
     assert not _artiv_messages_at(controller, cs, frame)
 
 
-def test_artiv_restarts_stationary_wait_after_invalid_can():
+def test_artiv_restarts_wait_after_invalid_can():
   controller, cs = _artiv_test_controller()
   assert not _artiv_messages_at(controller, cs, 1000, can_valid=False)
-  assert not _artiv_messages_at(controller, cs, 1999)
-  assert [msg.dat for msg in _artiv_messages_at(controller, cs, 2000)] == [b"\x02\x10\x02"]
+  assert not _artiv_messages_at(controller, cs, 1099)
+  assert [data for _, data, _ in _artiv_messages_at(controller, cs, 1100)] == [b"\x02\x10\x02"]
 
 
 def test_artiv_programming_is_not_enabled_for_other_psa_platforms():
   for platform in CAR:
-    if platform != CAR.PSA_PEUGEOT_3008:
+    if platform not in {CAR.PSA_CITROEN_C4_SPACETOURER, CAR.PSA_PEUGEOT_3008}:
       controller, cs = _artiv_test_controller(platform)
       for frame in (200, 1000, 1500, 10000):
         assert not _artiv_messages_at(controller, cs, frame)
