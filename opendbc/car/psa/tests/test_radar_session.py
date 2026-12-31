@@ -65,7 +65,6 @@ class TestRadarNeutralMessages(unittest.TestCase):
   def setUp(self):
     # [radar optin] - START
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
-    cp.dashcamOnly = False  # These tests exercise the opted-in controller, not the recording default.
     # [radar optin] - END
     self.controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
     self.cs = SimpleNamespace(eps_active=False, out=structs.CarState())
@@ -132,7 +131,6 @@ class TestRadarSession(unittest.TestCase):
   def setUp(self):
     # [radar optin] - START
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
-    cp.dashcamOnly = False  # These tests exercise the opted-in controller, not the recording default.
     # [radar optin] - END
     self.controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
     self.assertTrue(hasattr(self.controller, 'radar_active'))
@@ -365,7 +363,6 @@ class TestRadarSessionInterface(unittest.TestCase):
   def test_real_tx_echoes_maintain_can_valid_and_missing_echoes_are_not_hidden(self):
     # [radar optin] - START
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
-    cp.dashcamOnly = False  # These tests exercise the opted-in controller, not the recording default.
     # [radar optin] - END
     interface = CarInterface(cp)
     self.assertTrue(hasattr(interface.CC, 'radar_active'))

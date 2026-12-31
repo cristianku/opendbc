@@ -25,8 +25,6 @@ class CarInterface(CarInterfaceBase):
     ret.brand = 'psa'
 
     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.psa)]
-    # Dashcam mode while recording human driving for openpilot.distill: openpilot cannot engage.
-    ret.dashcamOnly = True
 
     if candidate in (CAR.PSA_PEUGEOT_3008,CAR.PSA_CITROEN_C4_SPACETOURER):
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
@@ -37,6 +35,10 @@ class CarInterface(CarInterfaceBase):
       ret.steerLimitTimer = 0.1
       ret.steerAtStandstill = False
     else:
+      # [dashcam] - START
+      # Keep upstream's recording-only restriction on the angle-steering platforms.
+      ret.dashcamOnly = True
+      # [dashcam] - END
       angle_bus = PSASafetyFlags.ANGLE_CAM_BUS if candidate == CAR.PSA_PEUGEOT_508 else PSASafetyFlags.ANGLE_MAIN_BUS
       ret.safetyConfigs[0].safetyParam = angle_bus.value
       ret.steerActuatorDelay = 0.3

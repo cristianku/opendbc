@@ -574,20 +574,18 @@ class TestLongitudinalCommands(unittest.TestCase):
           available = platform in (CAR.PSA_PEUGEOT_3008, CAR.PSA_CITROEN_C4_SPACETOURER)
           enabled = available and alpha_long
           self.assertEqual(cp.alphaLongitudinalAvailable, available)
-          self.assertTrue(cp.dashcamOnly)  # The comma recording branch always stays passive.
+          # [dashcam] - START
+          self.assertEqual(cp.dashcamOnly, platform in (CAR.PSA_PEUGEOT_208, CAR.PSA_PEUGEOT_508))
+          # [dashcam] - END
           self.assertEqual(cp.openpilotLongitudinalControl, enabled)
           self.assertEqual(bool(cp.safetyConfigs[0].safetyParam & PSA_LONG_CONTROL), enabled)
           self.assertTrue(cp.pcmCruise)
-          controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
-          self.assertFalse(controller.longitudinal_enabled)
-          cp.dashcamOnly = False  # Exercise the opt-in profile separately from the recording default.
           controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
           self.assertEqual(controller.longitudinal_enabled, enabled)
 
   def test_alpha_long_params_reach_actual_command_generation(self):
     cp = CarInterface.get_params(CAR.PSA_PEUGEOT_3008, {0: {}, 1: {}, 2: {}}, [], True, False, False)
     self.h = LongitudinalHarness()
-    cp.dashcamOnly = False  # Simulate an active car, using the real safety config.
     self.h.controller = CarController({Bus.main: 'psa_aee2010_r3'}, cp)
     self.h.activate()
     _, values = self.h.emission()
